@@ -1,5 +1,11 @@
 """
-Research stage: one agent with a tool loop.
+Research stage: agents with a tool loop.
+
+  * research.two_track = true (default): two researchers run in parallel, as in Panshul42's
+    Q2-2025 winning bot. The HISTORICAL track looks for reference classes and base rates,
+    the CURRENT track for the latest news and data. They share one numbered source list.
+    The outside-view forecasting step sees only the historical report.
+  * read_page results are summarized by a cheap model with the question in view.
 
   * At least `research.min_iterations` and at most `research.max_iterations` tool rounds.
   * Tools are bound to a lookback window that ends at the cutoff date.
@@ -10,6 +16,7 @@ Research stage: one agent with a tool loop.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -32,7 +39,25 @@ REPORT_SECTIONS = [
     "Historical base rates",
     "Information gaps",
 ]
+HISTORICAL_SECTIONS = [
+    "Reference classes",
+    "Historical base rates",
+    "Past analogues and timelines",
+    "Information gaps",
+]
+CURRENT_SECTIONS = [
+    "Resolution source status",
+    "Current situation",
+    "Latest data",
+    "Prediction markets",
+    "Models and experts",
+    "Key mechanisms",
+    "Information gaps",
+]
+HISTORICAL_HEADER = "# Historical research"
+CURRENT_HEADER = "# Current research"
 MAX_TOOL_CALLS_PER_ROUND = 3
+PAGE_SUMMARY_THRESHOLD = 3000   # read_page texts longer than this are summarized for the question
 
 
 @dataclass
@@ -44,6 +69,7 @@ class ResearchResult:
     warnings: list[str] = field(default_factory=list)
     iterations: int = 0
     summary: str = ""
+    historical: str = ""             # two-track only: the historical report (with its cited sources)
 
     def to_dict(self) -> dict:
         return self.__dict__.copy()
@@ -75,9 +101,12 @@ Your job is to gather evidence, NOT to forecast. Never state your own probabilit
 for the question. You may report probabilities published by prediction markets, models or experts,
 always with their source.
 
+{focus}
 Work in rounds: each round, call one or more search tools with specific, varied queries
 (names, places, institutions, data series, "polymarket <topic>", "metaculus <topic>", base rates).
 You must complete at least {min_it} rounds and at most {max_it} rounds of searching.
+Information comes from the internet: separate facts from opinions, and only report opinions of
+identifiable experts or institutions.
 
 Every search result has a number like [7]. Every factual sentence in your report must cite
 its source number(s) in square brackets, e.g. "Talks resumed on 3 March [2][5]." Only use
@@ -87,6 +116,19 @@ When done, write the final report in English with EXACTLY these markdown section
 {sections}
 Do not add a sources list (it is generated automatically). Do not include tool calls,
 JSON, or your internal reasoning in the report."""
+
+
+FOCUS_ONE_TRACK = """If the resolution criteria or fine print name a source (a web page, dataset, list or
+dashboard) and you have a read_page tool, read that page first and report what it shows today."""
+
+FOCUS_HISTORICAL = """Your track is HISTORY ONLY: the outside view. Find reference classes (similar past
+events, similar actors, similar time windows), count how often the outcome happened, and how long
+such things usually take. Do not spend searches on this week's news; another researcher covers it."""
+
+FOCUS_CURRENT = """Your track is CURRENT INFORMATION: the inside view. If the resolution criteria or fine
+print name a source (a web page, dataset, list or dashboard) and you have a read_page tool, read that
+page FIRST and report exactly what it shows today. Then find the latest news, data, official
+statements, prediction markets and expert views. Another researcher covers historical base rates."""
 
 
 def _format_results(results: list[tuple[int, SourceItem]]) -> str:
@@ -101,20 +143,64 @@ def _format_results(results: list[tuple[int, SourceItem]]) -> str:
 
 async def run_research(ctx: RunContext, cfg: Config, qv: QuestionView) -> ResearchResult:
     r = cfg.get_path
-    min_it, max_it = int(r("research.min_iterations")), int(r("research.max_iterations"))
     window = TimeWindow.for_question(cfg, ctx.cutoff, qv.resolution_date)
     tool_names = available_tools(cfg) if not ctx.fake else list(r("research.tools"))
     schemas = tool_schemas(tool_names)
     registry = SourceRegistry()
+    win = [window.start.isoformat(), window.end.isoformat()]
 
     if not schemas:
         ctx.warnings.append("No research tools available (missing API keys); research is empty.")
         empty = "\n\n".join(f"## {s}\nNo research tools were available." for s in REPORT_SECTIONS)
-        return ResearchResult(report=empty, sources=[], window=[window.start.isoformat(), window.end.isoformat()],
-                              warnings=list(ctx.warnings))
+        return ResearchResult(report=empty, sources=[], window=win, warnings=list(ctx.warnings))
 
+    min_it, max_it = int(r("research.min_iterations")), int(r("research.max_iterations"))
+    if not r("research.two_track", False):
+        report, rounds = await _research_track(ctx, cfg, qv, window, schemas, registry, FOCUS_ONE_TRACK,
+                                               REPORT_SECTIONS, min_it, max_it, "")
+        report, cited = enforce_citations(ctx, report, len(registry.items))
+        return ResearchResult(report=report + _sources_block(registry, cited), sources=registry.as_dicts(),
+                              window=win, tool_log=list(ctx.tool_log), warnings=list(ctx.warnings),
+                              iterations=rounds)
+
+    h_min = int(r("research.historical_min_iterations", 2))
+    h_max = max(h_min, int(r("research.historical_max_iterations", 4)))
+    (hist, h_rounds), (cur, c_rounds) = await asyncio.gather(
+        _research_track(ctx, cfg, qv, window, schemas, registry, FOCUS_HISTORICAL, HISTORICAL_SECTIONS,
+                        h_min, h_max, "historical"),
+        _research_track(ctx, cfg, qv, window, schemas, registry, FOCUS_CURRENT, CURRENT_SECTIONS,
+                        min_it, max_it, "current"),
+    )
+    hist, hist_cited = enforce_citations(ctx, hist, len(registry.items))
+    cur, cur_cited = enforce_citations(ctx, cur, len(registry.items))
+    report = (f"{HISTORICAL_HEADER}\n\n{hist}\n\n{CURRENT_HEADER}\n\n{cur}"
+              + _sources_block(registry, hist_cited | cur_cited))
+    return ResearchResult(
+        report=report,
+        sources=registry.as_dicts(),
+        window=win,
+        tool_log=list(ctx.tool_log),
+        warnings=list(ctx.warnings),
+        iterations=h_rounds + c_rounds,
+        historical=f"{HISTORICAL_HEADER}\n\n{hist}" + _sources_block(registry, hist_cited),
+    )
+
+
+def _sources_block(registry: SourceRegistry, cited: set[int]) -> str:
+    return "\n\n## Sources\n" + "\n".join(
+        f"[{s['id']}] {s['title']} — {s['url']}" + (f" ({s['published'][:10]})" if s["published"] else "")
+        for s in registry.as_dicts() if s["id"] in cited
+    )
+
+
+async def _research_track(
+    ctx: RunContext, cfg: Config, qv: QuestionView, window: TimeWindow, schemas: list[dict],
+    registry: SourceRegistry, focus: str, sections: list[str], min_it: int, max_it: int, track: str,
+) -> tuple[str, int]:
+    """One researcher's tool loop. Returns (cleaned report without sources, search rounds)."""
+    r = cfg.get_path
     system = SYSTEM_PROMPT.format(
-        min_it=min_it, max_it=max_it, sections="\n".join(f"## {s}" for s in REPORT_SECTIONS)
+        focus=focus, min_it=min_it, max_it=max_it, sections="\n".join(f"## {s}" for s in sections)
     )
     user = (
         f"{qv.prompt_block(ctx.today)}\n\n"
@@ -124,6 +210,7 @@ async def run_research(ctx: RunContext, cfg: Config, qv: QuestionView) -> Resear
     messages: list[dict] = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     rounds = 0
     final_text = ""
+    meta_base = {"min": min_it, "max": max_it, "question": qv, "track": track, "sections": sections}
     for _guard in range(max_it + 4):
         can_search = rounds < max_it
         res = await llm.complete(
@@ -131,15 +218,19 @@ async def run_research(ctx: RunContext, cfg: Config, qv: QuestionView) -> Resear
             temperature=r("llm.researcher_temperature", 0.2),
             tools=schemas if can_search else None,
             timeout=r("llm.timeout_seconds", 240), max_retries=r("llm.max_retries", 2),
-            meta={"round": rounds, "min": min_it, "max": max_it, "question": qv},
+            meta={**meta_base, "round": rounds},
         )
         if res.tool_calls and can_search:
             messages.append(_assistant_tool_message(res))  # clean, provider-neutral format
             for tc in res.tool_calls[:MAX_TOOL_CALLS_PER_ROUND]:
                 try:
                     items = await run_tool(ctx, cfg, window, tc.name, tc.arguments)
+                    if tc.name == "read_page":
+                        items = [await _summarize_page(ctx, cfg, qv, it) for it in items]
+                        if not items:
+                            content = "No readable version of this page from before today."
                     numbered = [(registry.add(it), it) for it in items]
-                    content = _format_results(numbered)
+                    content = _format_results(numbered) if items or tc.name != "read_page" else content
                 except Exception as e:  # a failing tool should not kill research
                     logger.warning(f"Tool {tc.name} failed: {e}")
                     content = f"Tool error: {type(e).__name__}: {str(e)[:200]}"
@@ -158,15 +249,14 @@ async def run_research(ctx: RunContext, cfg: Config, qv: QuestionView) -> Resear
             messages.append({
                 "role": "user",
                 "content": f"You have completed {rounds} search round(s); the minimum is {min_it}. "
-                           "Keep searching: cover angles you have not yet covered (base rates, prediction "
-                           "markets, official statements, latest data).",
+                           "Keep searching: cover angles you have not yet covered.",
             })
             continue
         final_text = res.text
         break
 
     report = clean_report(final_text)
-    missing = [s for s in REPORT_SECTIONS if not re.search(rf"^##\s*{re.escape(s)}", report, re.M | re.I)]
+    missing = [s for s in sections if not re.search(rf"^##\s*{re.escape(s)}", report, re.M | re.I)]
     if missing:
         # one repair attempt: same facts, correct template
         messages += [
@@ -176,27 +266,38 @@ async def run_research(ctx: RunContext, cfg: Config, qv: QuestionView) -> Resear
         ]
         res = await llm.complete(ctx, "researcher", r("models.researcher"), messages,
                                  temperature=0.0, timeout=r("llm.timeout_seconds", 240),
-                                 meta={"repair": True, "question": qv})
+                                 meta={**meta_base, "repair": True})
         report = clean_report(res.text)
-        still = [s for s in REPORT_SECTIONS if not re.search(rf"^##\s*{re.escape(s)}", report, re.M | re.I)]
+        still = [s for s in sections if not re.search(rf"^##\s*{re.escape(s)}", report, re.M | re.I)]
         if still:
-            ctx.warnings.append(f"Research report still missing sections: {still}")
+            ctx.warnings.append(f"Research report{' (' + track + ')' if track else ''} still missing sections: {still}")
+    return report, rounds
 
-    report, cited = enforce_citations(ctx, report, len(registry.items))
-    sources = registry.as_dicts()
-    cited_sources = [s for s in sources if s["id"] in cited]
-    report += "\n\n## Sources\n" + "\n".join(
-        f"[{s['id']}] {s['title']} — {s['url']}" + (f" ({s['published'][:10]})" if s["published"] else "")
-        for s in cited_sources
+
+PAGE_SUMMARY_PROMPT = """You help a forecaster working on this question:
+
+{header}
+
+Below is the text of one web page ({url}). Summarize ONLY what this page says that matters for the
+question and its resolution criteria: exact figures, dates, names, status. If the page is the
+resolution source, say exactly what it currently shows. Do not add your own knowledge or a forecast.
+If the extracted text looks incomplete or broken, say so first. At most 300 words.
+
+Page text:
+{text}"""
+
+
+async def _summarize_page(ctx: RunContext, cfg: Config, qv: QuestionView, item: SourceItem) -> SourceItem:
+    if len(item.snippet) <= PAGE_SUMMARY_THRESHOLD:
+        return item
+    res = await llm.complete(
+        ctx, "summarizer", cfg.get_path("models.summarizer"),
+        [{"role": "user", "content": PAGE_SUMMARY_PROMPT.format(
+            header=qv.prompt_block(ctx.today), url=item.url, text=item.snippet)}],
+        temperature=0.0, meta={"question": qv, "page": item.url},
     )
-    return ResearchResult(
-        report=report,
-        sources=sources,
-        window=[window.start.isoformat(), window.end.isoformat()],
-        tool_log=list(ctx.tool_log),
-        warnings=list(ctx.warnings),
-        iterations=rounds,
-    )
+    return SourceItem(title=item.title, url=item.url, snippet=f"(Summary of the full page) {res.text.strip()}",
+                      published=item.published, provider=item.provider)
 
 
 def _assistant_tool_message(res: llm.LlmResult) -> dict:

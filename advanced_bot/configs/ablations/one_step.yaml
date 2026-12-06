@@ -1,0 +1,4 @@
+# Ablation: one-step (a)-(h) draft instead of outside view -> inside view
+extends: ../default.yaml
+forecasting:
+  mode: one_step

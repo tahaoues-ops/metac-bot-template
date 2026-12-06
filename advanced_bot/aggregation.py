@@ -44,6 +44,7 @@ def aggregate(
     member_names: list[str],
     agg_cfg: dict,
     output_cfg: dict,
+    calibration_cfg: dict | None = None,
 ) -> dict:
     if not predictions:
         raise ValueError("No predictions to aggregate")
@@ -52,6 +53,9 @@ def aggregate(
 
     if qv.kind == "binary":
         p = aggregate_binary([x["p"] for x in predictions], w, agg_cfg.get("binary", "weighted_logodds"), d)
+        cal = calibration_cfg or {}
+        if cal.get("platt"):
+            p = platt(p, float(cal.get("a", 1.0)), float(cal.get("b", 0.0)))
         lo, hi = output_cfg.get("min_probability", 0.01), output_cfg.get("max_probability", 0.99)
         return {"p": min(max(p, lo), hi)}
     if qv.kind == "multiple_choice":
@@ -60,6 +64,11 @@ def aggregate(
         return {"probs": apply_mc_floor(probs, output_cfg.get("mc_min_probability", 0.01))}
     values = aggregate_quantiles([x["percentiles"] for x in predictions], w, agg_cfg.get("numeric", "weighted_quantile_mean"))
     return {"percentiles": [[p, v] for p, v in zip(PERCENTILES, repair_percentiles(qv, values))]}
+
+
+def platt(p: float, a: float, b: float) -> float:
+    """Platt scaling: p' = sigmoid(a * logit(p) + b). Fitted by `eval.py ensemble` (100+ questions)."""
+    return sigmoid(a * logit(p) + b)
 
 
 def aggregate_binary(ps: list[float], w: list[float], method: str, extremize: float = 1.0) -> float:

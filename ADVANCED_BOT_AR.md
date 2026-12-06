@@ -7,8 +7,8 @@
 | | البوت البسيط | البوت المتطوّر |
 |---|---|---|
 | الملف | `geo_forecaster.py` | `run_advanced.py` ومجلد `advanced_bot/` |
-| البحث | نموذج واحد يبحث في الويب | وكيل بحث يقوم بـ 4 إلى 6 جولات (AskNews، بحث ويب، ويكيبيديا) |
-| التوقّع | 3 محاولات من نموذج واحد | 3 متنبّئين من نماذج مختلفة، ولكل منهم ناقد يراجعه جولتين |
+| البحث | نموذج واحد يبحث في الويب | باحثان معاً: واحد للتاريخ والمعدلات الأساسية، وآخر للأخبار الحالية ويقرأ مصدر الحسم مباشرة |
+| التوقّع | 3 محاولات من نموذج واحد | 3 متنبّئين من 3 شركات، على خطوتين: نظرة خارجية من التاريخ، ثم نظرة داخلية تبدأ من نظرة نموذج آخر |
 | الفحوص | لا شيء | تحقّق من الصيغة، والحساب، والحقائق غير الموثّقة، والاتساق |
 | التكلفة | سنتات | أعلى بكثير (عشرات الاستدعاءات لكل سؤال) |
 
@@ -88,9 +88,9 @@ python run_advanced.py --mode custom --question "Will ... before 2026-12-31?" --
 | `python eval.py collect --n 300` | يجمع 300 سؤال محسوم من بطولات البوتات السابقة | لا |
 | `python eval.py research --limit 20` | يبحث لكل سؤال **مرة واحدة فقط** بأخبار قبل تاريخ فتحه، ويحفظ البحث، ويستبعد أي سؤال يكشف بحثُه النتيجة | نعم |
 | `python eval.py score` | يحسب الدرجات ومنحنى المعايرة | نعم، أول مرة |
-| `python eval.py --config no_critic --config default` | يقارن نسختين، ويقول إن كان الفرق **حقيقياً أم مجرد ضجيج** | نعم |
+| `python eval.py --config default --config with_critic` | يقارن نسختين، ويقول إن كان الفرق **حقيقياً أم مجرد ضجيج** | نعم |
 | `python eval.py ablate` | يجرّب حذف كل ميزة على حدة، ويكتب أي الميزات تستحق تكلفتها | نعم |
-| `python eval.py ensemble --config ensemble` | يحسب أفضل وزن لكل نموذج، ومدى تشابه النماذج، وأيّها يضيف فعلاً | نعم |
+| `python eval.py ensemble` | يحسب وزن كل نموذج ومعايرة Platt (لا يوصي بهما قبل 100 سؤال محسوم)، ومدى تشابه النماذج، وأيّها يضيف فعلاً | نعم |
 | `python eval.py research-sets` | يقارن AskNews وحده، وFutureSearch، والاثنين معاً | نعم |
 | `python eval.py export-rl` | يحفظ بيانات جاهزة لتدريب مستقبلي | لا |
 
@@ -121,8 +121,15 @@ python run_advanced.py --mode custom --question "Will ... before 2026-12-31?" --
 كل شيء في ملف واحد: `advanced_bot/configs/default.yaml`، وفيه شرح لكل سطر.
 - **النماذج:** `models:` و`ensemble.members`. أسماء النماذج من https://openrouter.ai/models
 - **عدد المتنبّئين:** `ensemble.total_forecasters`.
-- **جولات النقد:** `critique.rounds`.
+- **النقد:** مطفأ (`critique.enabled: false`) لأنه يضاعف التكلفة ثلاث مرات دون نفع ثابت.
+- **طريقة التنبؤ:** `forecasting.mode` (خطوتان أو خطوة واحدة) و`forecasting.cross_pollinate`.
+- **البحث على مسارين:** `research.two_track`.
+- **معايرة Platt:** `calibration:`. اتركها مطفأة حتى 100 سؤال محسوم.
 - **حدود البحث:** `research.min_iterations` و`research.max_iterations`.
-- **طريقة التجميع والتطرّف:** `aggregation:`.
+- **طريقة التجميع:** `aggregation:`. اترك `extremize: 1.0`، فالتضخيم أضرّ في الاختبارات المنشورة.
+
+**مصدر الأفكار:** البحث على مسارين، والتنبؤ على خطوتين، وسلم الأدلة، وقائمة التحقق، مأخوذة من بوت
+[Panshul42](https://github.com/Panshul42/Forecasting_Bot_Q2) (الأول في Metaculus Q2 2025). رخصته AGPL-3.0،
+ونصها في `advanced_bot/licenses/`.
 
 </div>

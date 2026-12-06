@@ -109,6 +109,7 @@ def _validate(cfg: Config) -> None:
         "aggregation.numeric": {"weighted_quantile_mean", "median_quantile"},
         "prompt_style": {"structured", "simple"},
         "checks.verification": {"off", "flag", "verify"},
+        "forecasting.mode": {"one_step", "two_step"},
     }
     for path, options in allowed.items():
         if r(path) not in options:

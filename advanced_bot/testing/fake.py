@@ -66,18 +66,31 @@ def fake_complete(ctx: RunContext, role: str, model: str, messages: list[dict], 
 def _researcher(ctx: RunContext, messages, tools, meta) -> LlmResult:
     rnd = meta.get("round", 0)
     leak = meta["question"].key.split("-")[0].endswith("5")  # every 10th synthetic question leaks
+    sections = meta.get("sections")
+    if meta.get("track") == "historical":
+        leak = False  # the leak lives in current news
     if meta.get("repair"):
-        return LlmResult(text=_report(leak))
+        return LlmResult(text=_report(leak, sections))
     offered = [t["function"]["name"] for t in tools or []]
     if offered and rnd < meta.get("min", 4):
         name = offered[rnd % len(offered)]
         q = meta["question"].q.question_text[:50]
         args = {"topic": q} if name == "wikipedia" else {"query": f"{q} angle {rnd}"}
         return LlmResult(text="", tool_calls=[ToolCall(id=f"call_{rnd}", name=name, arguments=args)])
-    return LlmResult(text="<think>internal notes that must be stripped</think>\n" + _report(leak))
+    return LlmResult(text="<think>internal notes that must be stripped</think>\n" + _report(leak, sections))
 
 
-def _report(leak: bool = False) -> str:
+def _report(leak: bool = False, sections: list[str] | None = None) -> str:
+    if sections:
+        body = []
+        for i, sec in enumerate(sections):
+            line = f"- Synthetic finding {i + 1} for {sec.lower()}, 3 of 10 cases (30%) [{i % 3 + 1}]."
+            if sec == "Information gaps":
+                line = "- No data on private negotiations."
+            if leak and i == 1:
+                line += "\n- Later coverage says the question was RESOLVED AS the final outcome [2]."
+            body.append(f"## {sec}\n{line}\n")
+        return "\n".join(body) + "\n## Sources\n[1] should be removed by code"
     return (
         "## Current situation\n- Talks are ongoing according to officials [1].\n"
         + ("- Later coverage says the question was RESOLVED AS the final outcome [2].\n" if leak else "") + "\n"

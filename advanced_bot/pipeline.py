@@ -46,9 +46,9 @@ async def forecast_from_research(
     ctx: RunContext, cfg: Config, qv: QuestionView, research: ResearchResult
 ) -> QuestionForecast:
     research_text = research.summary if cfg.get_path("summary.use_for_forecast") and research.summary else research.report
-    members = await run_all_forecasters(ctx, cfg, qv, research_text)
+    members = await run_all_forecasters(ctx, cfg, qv, research_text, research.historical or None)
     final = aggregate(qv, [m.prediction for m in members], [m.member for m in members],
-                      cfg.get("aggregation", {}), cfg.get("output", {}))
+                      cfg.get("aggregation", {}), cfg.get("output", {}), cfg.get("calibration", {}))
     fc = QuestionForecast(
         question_key=qv.key, kind=qv.kind, prediction=final, members=members, explanation="",
         cost=ctx.total_cost, seconds=ctx.elapsed_seconds, models_used=ctx.models_used(),
@@ -77,6 +77,8 @@ def render_explanation(cfg: Config, qv: QuestionView, research: ResearchResult, 
     cost_lines = "\n".join(f"  - {k}: ${v:.4f}" for k, v in ctx.cost_by_model().items())
     warnings = "\n".join(f"- {w}" for w in fc.warnings) or "- none"
     reasoning = "\n\n".join(m.reasoning for m in fc.members)
+    calibration = (f"Platt a={cfg.get_path('calibration.a')} b={cfg.get_path('calibration.b')}"
+                   if cfg.get_path("calibration.platt") else "none")
     return f"""# Summary
 *Question*: {qv.q.question_text}
 *Final prediction*: {readable(qv, fc.prediction)}
@@ -85,6 +87,7 @@ def render_explanation(cfg: Config, qv: QuestionView, research: ResearchResult, 
 *Cost*: ${fc.cost:.4f} (LiteLLM estimate; search APIs not included)
 {cost_lines}
 *Time*: {fc.seconds / 60:.1f} minutes
+*Calibration*: {calibration}
 *Research window*: {research.window[0][:10]} to {research.window[1][:10]}, {research.iterations} search rounds
 
 ## Forecasters

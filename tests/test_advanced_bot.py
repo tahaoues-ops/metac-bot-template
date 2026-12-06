@@ -32,16 +32,27 @@ def nq(lo, hi, open_lo, open_hi):
 
 class TestConfig(unittest.TestCase):
     def test_inheritance_and_names(self):
-        c = load_config("no_critic")
-        self.assertEqual(c.name, "no_critic")
-        self.assertFalse(c.get_path("critique.enabled"))
+        c = load_config("with_critic")
+        self.assertEqual(c.name, "with_critic")
+        self.assertTrue(c.get_path("critique.enabled"))
         self.assertEqual(c.get_path("critique.rounds"), 2)  # inherited
+        self.assertFalse(load_config().get_path("critique.enabled"))  # off by default
 
     def test_forecaster_fingerprint_sharing(self):
         d = load_config()
         self.assertEqual(d.forecaster_fingerprint(), load_config("forecasters_5").forecaster_fingerprint())
         self.assertEqual(d.forecaster_fingerprint(), load_config("forecasters_1").forecaster_fingerprint())
-        self.assertNotEqual(d.forecaster_fingerprint(), load_config("no_critic").forecaster_fingerprint())
+        self.assertNotEqual(d.forecaster_fingerprint(), load_config("with_critic").forecaster_fingerprint())
+        self.assertNotEqual(d.forecaster_fingerprint(), load_config("one_step").forecaster_fingerprint())
+
+    def test_defaults_follow_the_evidence(self):
+        d = load_config()
+        self.assertEqual(d.get_path("aggregation.extremize"), 1.0)
+        self.assertEqual(d.get_path("output.min_probability"), 0.02)
+        self.assertEqual(d.get_path("output.max_probability"), 0.98)
+        self.assertFalse(d.get_path("calibration.platt"))
+        self.assertEqual(d.get_path("forecasting.mode"), "two_step")
+        self.assertTrue(d.get_path("research.two_track"))
 
     def test_publish_off_by_default(self):
         self.assertFalse(load_config().get("publish_to_metaculus"))
@@ -113,6 +124,14 @@ class TestArithmeticAndVerification(unittest.TestCase):
 
 
 class TestAggregation(unittest.TestCase):
+    def test_platt(self):
+        self.assertAlmostEqual(aggregation.platt(0.3, 1.0, 0.0), 0.3)
+        self.assertGreater(aggregation.platt(0.3, 1.0, 0.5), 0.3)
+        self.assertLess(aggregation.platt(0.8, 0.5, 0.0), 0.8)
+        out = aggregation.aggregate(BINARY, [{"p": 0.3}], ["x"], {"binary": "mean"}, OUT,
+                                    {"platt": True, "a": 1.0, "b": 0.5})
+        self.assertAlmostEqual(out["p"], aggregation.platt(0.3, 1.0, 0.5))
+
     def test_binary_methods(self):
         ps, w = [0.2, 0.5, 0.8], [1 / 3] * 3
         self.assertAlmostEqual(aggregation.aggregate_binary(ps, w, "median"), 0.5)
@@ -179,7 +198,7 @@ class TestResearchAndPipeline(unittest.TestCase):
     def test_research_loop_limits_and_cleaning(self):
         from advanced_bot.researcher import run_research
 
-        cfg = load_config()
+        cfg = load_config("one_track_research")
         cfg["research"]["min_iterations"] = 5
         cfg["research"]["max_iterations"] = 5
         ctx = RunContext(cutoff=BINARY.q.open_time, backtest=True)
@@ -188,7 +207,70 @@ class TestResearchAndPipeline(unittest.TestCase):
         self.assertNotIn("<think>", r.report)
         self.assertNotIn("[99]", r.report)
         self.assertIn("## Sources", r.report)
+        self.assertEqual(r.historical, "")
         self.assertTrue(r.window[1].startswith(BINARY.q.open_time.date().isoformat()))
+
+    def test_two_track_research(self):
+        from advanced_bot.researcher import run_research
+
+        cfg = load_config()
+        cfg["research"].update(min_iterations=4, max_iterations=4,
+                               historical_min_iterations=2, historical_max_iterations=2)
+        ctx = RunContext(cutoff=BINARY.q.open_time, backtest=True)
+        r = asyncio.run(run_research(ctx, cfg, BINARY))
+        self.assertEqual(r.iterations, 6)
+        self.assertIn("# Historical research", r.report)
+        self.assertIn("# Current research", r.report)
+        self.assertIn("## Reference classes", r.historical)
+        self.assertIn("## Sources", r.historical)
+        self.assertNotIn("Current research", r.historical)
+        self.assertFalse([w for w in ctx.warnings if "missing sections" in w])
+
+    def test_read_page_html_and_summary(self):
+        from advanced_bot.researcher import _summarize_page
+        from advanced_bot.tools import SourceItem, html_to_text
+
+        title, text = html_to_text("<title>Data &amp; stats</title><script>x()</script><p>Cases: 42</p>"
+                                   "<table><tr><td>2025</td><td>7</td></tr></table>")
+        self.assertEqual(title, "Data & stats")
+        self.assertIn("Cases: 42", text)
+        self.assertNotIn("x()", text)
+        ctx = RunContext(cutoff=BINARY.q.open_time, backtest=True)
+        long_item = SourceItem("t", "https://e.org", "word " * 2000, None, "read_page")
+        out = asyncio.run(_summarize_page(ctx, load_config(), BINARY, long_item))
+        self.assertTrue(out.snippet.startswith("(Summary of the full page)"))
+        short = SourceItem("t", "https://e.org", "short page", None, "read_page")
+        self.assertIs(asyncio.run(_summarize_page(ctx, load_config(), BINARY, short)), short)
+
+    def test_two_step_cross_pollination(self):
+        from advanced_bot.forecasters import forecaster_slots, outside_view_source, run_all_forecasters
+
+        cfg = load_config()
+        src = {s.member: outside_view_source(cfg, s).member for s in forecaster_slots(cfg)}
+        self.assertEqual(src, {"claude": "gpt", "gpt": "gemini", "gemini": "claude"})
+        own = load_config("no_cross_pollination")
+        self.assertTrue(all(outside_view_source(own, s) == s for s in forecaster_slots(own)))
+
+        ctx = RunContext(cutoff=BINARY.q.open_time, backtest=True)
+        runs = asyncio.run(run_all_forecasters(ctx, cfg, BINARY, "## Current situation\n- x [1]",
+                                               "# Historical research\n- y [1]"))
+        self.assertEqual(len(runs), 3)
+        for m in runs:
+            self.assertEqual(m.stages[0]["stage"], f"outside_view (by {src[m.member]})")
+            self.assertEqual(m.stages[1]["stage"], "inside_view")
+        roles = [c.role for c in ctx.calls]
+        self.assertEqual(roles.count("forecaster_outside"), 3)
+        outside_prompts = [c.messages[0]["content"] for c in ctx.calls if c.role == "forecaster_outside"]
+        self.assertTrue(all("Historical research" in p and "Current situation" not in p for p in outside_prompts))
+        self.assertNotIn("critic", roles)  # critique is off by default
+
+    def test_one_forecaster_still_gets_partner_outside_view(self):
+        from advanced_bot.forecasters import run_all_forecasters
+
+        cfg = load_config("forecasters_1")
+        ctx = RunContext(cutoff=BINARY.q.open_time, backtest=True)
+        runs = asyncio.run(run_all_forecasters(ctx, cfg, BINARY, "## Current\n- x [1]"))
+        self.assertEqual(runs[0].stages[0]["stage"], "outside_view (by gpt)")
 
     def test_tools_never_return_post_cutoff(self):
         from advanced_bot import tools
@@ -224,7 +306,8 @@ class TestResearchAndPipeline(unittest.TestCase):
         from advanced_bot.pipeline import forecast_from_research, to_forecasting_tools
         from advanced_bot.researcher import run_research
 
-        for cfg_name in ("default", "mixture_numeric", "mixture_time_to_event", "simple_prompt"):
+        for cfg_name in ("default", "one_step", "with_critic", "mixture_numeric", "mixture_time_to_event",
+                         "simple_prompt"):
             cfg = load_config(cfg_name)
             for qv in (BINARY, MC, NUMERIC, DATE):
                 ctx = RunContext(cutoff=qv.q.open_time, backtest=True)
@@ -270,7 +353,7 @@ class TestEvalEndToEnd(unittest.TestCase):
         from advanced_bot.eval import data
         from advanced_bot.eval.export import export_rl
 
-        cfg = self._cfg("no_critic")
+        cfg = self._cfg("default")
         data.save_questions(cfg, make_questions(8))
         asyncio.run(data.build_research(cfg))
         asyncio.run(data.run_config(cfg))

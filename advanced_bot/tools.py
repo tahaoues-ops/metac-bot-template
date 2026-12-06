@@ -9,10 +9,14 @@ Tools:
   web          Exa web search (published-date filter)          EXA_API_KEY
   wikipedia    Wikipedia article *as it was* on the cutoff date (no key)
   futuresearch FutureSearch MCP server (optional)              see `futuresearch:` in config
+  read_page    Read one web page in full, e.g. the source named in the resolution criteria (no key).
+               Live runs fetch the page now; back-tests read the Wayback Machine snapshot
+               taken at or before the cutoff, and nothing if there is none.
 """
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import os
 import re
@@ -27,6 +31,8 @@ from advanced_bot.llm import RunContext
 logger = logging.getLogger(__name__)
 
 WIKI_API = "https://en.wikipedia.org/w/api.php"
+WAYBACK_API = "https://archive.org/wayback/available"
+PAGE_MAX_CHARS = 20000
 EXA_API = "https://api.exa.ai/search"
 USER_AGENT = "metac-advanced-bot/0.1 (research tool; contact via repository)"
 
@@ -141,6 +147,17 @@ def tool_schemas(names: list[str]) -> list[dict]:
                 "required": ["topic"],
             },
         },
+        "read_page": {
+            "name": "read_page",
+            "description": "Read one web page in full. Use it FIRST on any source URL named in the resolution "
+                           "criteria or fine print (the official data page, the list, the dashboard), and on "
+                           "the most important article you found. Returns a summary focused on the question.",
+            "parameters": {
+                "type": "object",
+                "properties": {"url": {"type": "string", "description": "Full http(s) URL"}},
+                "required": ["url"],
+            },
+        },
         "futuresearch": {
             "name": "futuresearch",
             "description": "Deep research search via FutureSearch. Use for complex questions needing many sources.",
@@ -154,7 +171,8 @@ def tool_schemas(names: list[str]) -> list[dict]:
     return [{"type": "function", "function": specs[n]} for n in names if n in specs]
 
 
-TOOL_NAME_TO_KEY = {"search_news": "asknews", "web_search": "web", "wikipedia": "wikipedia", "futuresearch": "futuresearch"}
+TOOL_NAME_TO_KEY = {"search_news": "asknews", "web_search": "web", "wikipedia": "wikipedia",
+                    "futuresearch": "futuresearch", "read_page": "read_page"}
 
 
 async def run_tool(
@@ -163,7 +181,7 @@ async def run_tool(
     key = TOOL_NAME_TO_KEY.get(tool_name)
     if key is None:
         raise ValueError(f"Unknown tool {tool_name}")
-    query = str(args.get("query") or args.get("topic") or "").strip()
+    query = str(args.get("query") or args.get("topic") or args.get("url") or "").strip()
     if not query:
         raise ValueError("empty query")
     w = window.narrowed(args.get("days_back"))
@@ -178,6 +196,9 @@ async def run_tool(
         items = await asyncio.to_thread(_exa, cfg, query, w)
     elif key == "wikipedia":
         items = await asyncio.to_thread(_wikipedia, query, w.end)
+    elif key == "read_page":
+        live = not ctx.backtest and ctx.cutoff > datetime.now(timezone.utc) - timedelta(days=2)
+        items = await asyncio.to_thread(_read_page, query, None if live else w.end)
     else:
         items = await _futuresearch(cfg, query)
 
@@ -309,6 +330,47 @@ def _wikipedia(topic: str, as_of: datetime) -> list[SourceItem]:
             provider="wikipedia",
         )
     ]
+
+
+def _read_page(url: str, as_of: datetime | None) -> list[SourceItem]:
+    """Full text of one page. as_of=None: fetch it now. Otherwise: the Wayback snapshot at or before as_of."""
+    if not re.match(r"^https?://", url):
+        raise ValueError("read_page needs a full http(s) URL")
+    headers = {"User-Agent": USER_AGENT}
+    fetch_url, published = url, None
+    if as_of is not None:
+        ts = as_of.astimezone(timezone.utc).strftime("%Y%m%d%H%M%S")
+        snap = requests.get(WAYBACK_API, params={"url": url, "timestamp": ts}, headers=headers, timeout=30).json()
+        closest = (snap.get("archived_snapshots") or {}).get("closest") or {}
+        snap_ts = closest.get("timestamp", "")
+        if not closest.get("available") or not snap_ts or snap_ts > ts:
+            return []  # no snapshot from before the cutoff: reading the live page would leak the future
+        fetch_url = f"https://web.archive.org/web/{snap_ts}id_/{url}"
+        published = datetime.strptime(snap_ts, "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+    r = requests.get(fetch_url, headers=headers, timeout=45)
+    r.raise_for_status()
+    ctype = r.headers.get("content-type", "")
+    if "html" not in ctype and "text" not in ctype and "json" not in ctype:
+        raise ValueError(f"unsupported content type {ctype or 'unknown'}")
+    title, text = html_to_text(r.text) if "html" in ctype else ("", r.text)
+    if not text.strip():
+        return []
+    return [SourceItem(title=title or url, url=url, snippet=text[:PAGE_MAX_CHARS], published=published,
+                       provider="read_page" + (":wayback" if as_of is not None else ""))]
+
+
+def html_to_text(raw: str) -> tuple[str, str]:
+    """(title, readable text) from HTML, standard library only."""
+    m = re.search(r"<title[^>]*>(.*?)</title>", raw, flags=re.S | re.I)
+    title = html.unescape(re.sub(r"\s+", " ", m.group(1))).strip() if m else ""
+    body = re.sub(r"<(script|style|noscript|svg|nav|footer|header|form)\b.*?</\1>", " ", raw, flags=re.S | re.I)
+    body = re.sub(r"<!--.*?-->", " ", body, flags=re.S)
+    body = re.sub(r"<(br|/p|/div|/li|/tr|/h[1-6]|/table)[^>]*>", "\n", body, flags=re.I)
+    body = re.sub(r"<(td|th)[^>]*>", " | ", body, flags=re.I)
+    body = html.unescape(re.sub(r"<[^>]+>", " ", body))
+    lines = [re.sub(r"[ \t\r\f\v]+", " ", ln).strip() for ln in body.splitlines()]
+    text = "\n".join(ln for ln in lines if ln)
+    return title, re.sub(r"\n{3,}", "\n\n", text)
 
 
 async def _futuresearch(cfg: Config, query: str) -> list[SourceItem]:

@@ -24,7 +24,7 @@ from advanced_bot.checks import FormatError, extract_json
 from advanced_bot.config import Config
 from advanced_bot.llm import RunContext
 from advanced_bot.aggregation import aggregate
-from advanced_bot.forecasters import forecaster_slots, run_forecaster
+from advanced_bot.forecasters import forecaster_slots, run_slots
 from advanced_bot.question_view import QuestionView, question_from_dict, question_to_dict
 from advanced_bot.researcher import ResearchResult, run_research, summarize
 
@@ -288,8 +288,7 @@ async def run_config(cfg: Config, limit: int | None = None, concurrency: int = 4
             ctx = RunContext(cutoff=datetime.fromisoformat(rec["cutoff"]), backtest=True, seed=seed)
             research = ResearchResult.from_dict(rec["research"])
             text = research.summary if cfg.get_path("summary.use_for_forecast") and research.summary else research.report
-            results = await asyncio.gather(*(run_forecaster(ctx, cfg, qv, s, text) for s in missing),
-                                           return_exceptions=True)
+            results = await run_slots(ctx, cfg, qv, missing, text, research.historical or None)
             path = out_dir / f"{qv.key}.json"
             record = _read(path) or {"key": qv.key, "kind": qv.kind, "fingerprint": cfg.forecaster_fingerprint(),
                                      "members": [], "calls": [], "cost": 0.0, "warnings": []}
@@ -301,7 +300,8 @@ async def run_config(cfg: Config, limit: int | None = None, concurrency: int = 4
                 record["members"].append({
                     "member": res.member, "model": res.model, "sample": res.sample,
                     "prediction": res.prediction, "flags": res.flags,
-                    "draft_prediction": res.stages[0]["prediction"] if res.stages else None,
+                    "draft_prediction": next((st["prediction"] for st in res.stages
+                                              if st["stage"] in ("draft", "inside_view")), None),
                 })
                 stats["forecasters_run"] += 1
             # prompt/output pairs for later RL training (export-rl)
@@ -338,7 +338,7 @@ def load_run(cfg: Config, recompute: bool = True) -> dict[str, dict]:
         if qv is None or len(members) < len(slots):
             continue
         pred = aggregate(qv, [m["prediction"] for m in members], [m["member"] for m in members],
-                         cfg.get("aggregation", {}), cfg.get("output", {}))
+                         cfg.get("aggregation", {}), cfg.get("output", {}), cfg.get("calibration", {}))
         out[rec["key"]] = {"kind": rec["kind"], "prediction": pred, "members": members,
                            "cost": rec.get("cost", 0.0) * len(slots) / max(len(rec["members"]), 1),
                            "calls": rec.get("calls", [])}

@@ -7,7 +7,7 @@ Evaluation environment for the advanced bot (back-testing on resolved questions)
   python eval.py score --config default                # scores + calibration
   python eval.py --config A --config B                 # compare two configs (runs what is missing)
   python eval.py ablate                                # section 4: all ablations vs the baseline
-  python eval.py ensemble --config ensemble            # section 2: fit weights / extremizing, correlations, LOO
+  python eval.py ensemble --config default             # section 2: weights (100+ q), Platt, correlations, LOO
   python eval.py research-sets                         # section 5: compare research tool sets
   python eval.py export-rl --config default            # section 6: JSONL for later RL training
 
@@ -53,7 +53,8 @@ def _confirm_spend(cfg, limit, args) -> bool:
     if not slots:
         return True
     rounds = cfg.get_path("critique.rounds") if cfg.get_path("critique.enabled") else 0
-    calls = slots * (1 + 2 * rounds)
+    two_step = 1 if cfg.get_path("forecasting.mode") == "two_step" else 0
+    calls = slots * (1 + two_step + 2 * rounds)
     msg = (f"Config '{cfg.name}': {len(work)} questions need {slots} forecaster runs "
            f"(~{calls} LLM calls).")
     if args.fake or args.yes:
@@ -189,7 +190,7 @@ def main() -> None:
     elif cmd == "ensemble":
         from advanced_bot.eval.ensemble import ensemble_report
 
-        cfg = _load(configs[0] if args.config else "ensemble", args)
+        cfg = _load(configs[0] if args.config else "default", args)
         if not ensure_run(cfg, args):
             return
         print(ensemble_report(cfg, seed=args.seed))

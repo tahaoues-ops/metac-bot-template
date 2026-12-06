@@ -1,7 +1,7 @@
 # =============================================================================
 # Advanced bot — the ONE settings file.
 #
-# Every experiment config (configs/ablations/*.yaml, configs/ensemble.yaml ...)
+# Every experiment config (configs/ablations/*.yaml ...)
 # starts with `extends: default.yaml` and only lists what it changes.
 #
 # Model names use LiteLLM format. With only OPENROUTER_API_KEY set, keep the
@@ -15,11 +15,11 @@ name: default
 publish_to_metaculus: false
 
 models:
-  researcher: openrouter/anthropic/claude-sonnet-4.5
-  summarizer: openrouter/openai/gpt-5-mini        # cheaper model for the 2-paragraph summary
-  critic: openrouter/openai/gpt-5
-  leak_judge: openrouter/openai/gpt-5-mini        # eval only: flags research that reveals the answer
-  verifier: openrouter/openai/gpt-5-mini          # used when checks.verification = verify
+  researcher: openrouter/anthropic/claude-sonnet-5.5
+  summarizer: openrouter/anthropic/claude-haiku-5.5   # cheap model: 2-paragraph summary + per-page summaries
+  critic: openrouter/openai/gpt-6.2-astra             # only used when critique.enabled = true
+  leak_judge: openrouter/anthropic/claude-haiku-5.5   # eval only: flags research that reveals the answer
+  verifier: openrouter/anthropic/claude-haiku-5.5     # used when checks.verification = verify
 
 llm:
   timeout_seconds: 240
@@ -30,10 +30,17 @@ llm:
 research:
   # Research set name. Cached eval research is stored under eval_data/research/<set_name>/,
   # so configs that use different tools must use different set names.
-  set_name: asknews_web_wiki
+  set_name: two_track_v1
   min_iterations: 4         # the researcher must make at least this many tool calls
   max_iterations: 6         # ... and at most this many
-  tools: [asknews, web, wikipedia]   # also available: futuresearch (see below)
+  tools: [asknews, web, wikipedia, read_page]   # also available: futuresearch (see below)
+  # Two research tracks, as in Panshul42's Q2-2025 winning bot: one researcher gathers
+  # HISTORY (reference classes, base rates), a second gathers CURRENT news. Both run in
+  # parallel with the iteration limits below. The outside-view forecasting step sees only
+  # the historical report. false = one combined researcher (old behaviour).
+  two_track: true
+  historical_min_iterations: 2
+  historical_max_iterations: 4
   # Lookback window = clamp(lookback_factor * days_until_resolution, min, max), ending at the
   # cutoff (now for live runs, the question's open date in eval).
   lookback_factor: 2.0
@@ -60,18 +67,30 @@ summary:
 
 ensemble:
   # Total number of forecasters. They are spread round-robin across `members`
-  # (3 -> one per family, 5 -> 2,2,1 ...). Each one runs the full critique loop.
+  # (3 -> one per family, 5 -> 2,2,1 ...). The strongest frontier model from each
+  # of three companies; larger ensembles have not been shown to help.
   total_forecasters: 3
   members:
-    - {name: claude, model: openrouter/anthropic/claude-sonnet-4.5}
-    - {name: gpt, model: openrouter/openai/gpt-5}
-    - {name: gemini, model: openrouter/google/gemini-2.5-pro}
+    - {name: claude, model: openrouter/anthropic/claude-opus-5.5}
+    - {name: gpt, model: openrouter/openai/gpt-6.2-astra}
+    - {name: gemini, model: openrouter/google/gemini-4-argon}
+
+forecasting:
+  # two_step (Panshul42): an OUTSIDE-VIEW forecast from the historical research only,
+  # then an INSIDE-VIEW forecast that starts from it and adjusts for current evidence.
+  # one_step: a single draft with the (a)-(h) template (old behaviour).
+  mode: two_step
+  # Each forecaster's inside-view step reads the outside view written by a DIFFERENT
+  # model family (claude <- gpt <- gemini <- claude), which cuts single-model bias.
+  cross_pollinate: true
 
 prompt_style: structured    # structured = template (a)-(h) | simple
 
 critique:
-  enabled: true
-  rounds: 2                 # draft -> (critic -> response) x rounds
+  # Off: triples the cost per forecaster, and LLM reviewers/judges have not been shown to
+  # improve accuracy. Compare with `python eval.py --config default --config with_critic`.
+  enabled: false
+  rounds: 2                 # draft -> (critic -> response) x rounds, when enabled
 
 checks:
   verification: flag        # off | flag (mark & exclude) | verify (quick search, needs research tools)
@@ -87,15 +106,23 @@ aggregation:
   binary: weighted_logodds  # median | mean | weighted_logodds
   multiple_choice: mean     # mean | median | weighted_logodds (log pooling)
   numeric: weighted_quantile_mean   # weighted_quantile_mean | median_quantile
-  extremize: 1.0            # >1 pushes away from 50% (log-odds multiplier)
-  weights: {}               # {member_name: weight}; empty = equal. Fitted by `eval.py ensemble`.
+  extremize: 1.0            # keep at 1.0: extremizing hurt LLM ensembles in published tests
+  weights: {}               # {member_name: weight}; empty = equal. Only fit after 100+ resolved questions.
   min_weight: 0.05          # floor so no model is ever removed entirely
+
+calibration:
+  # Platt scaling of the final binary probability: p' = sigmoid(a * logit(p) + b).
+  # Leave off until you have 100+ resolved questions; then `python eval.py ensemble`
+  # fits a and b out-of-sample and tells you whether it helps.
+  platt: false
+  a: 1.0
+  b: 0.0
 
 output:
   log_dir: logs/advanced
   arabic_summary: true      # extra cheap call: Arabic summary in the LOCAL log only (never posted)
-  min_probability: 0.01     # binary clamp
-  max_probability: 0.99
+  min_probability: 0.02     # binary clamp: one confident miss costs more than extremes gain
+  max_probability: 0.98
   mc_min_probability: 0.01  # each multiple-choice option gets at least 1%
 
 eval:

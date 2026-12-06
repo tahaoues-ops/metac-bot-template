@@ -23,10 +23,14 @@ from advanced_bot.eval.compare import compare
 
 # (feature, config without, config with, group, metric, change to apply when dropping)
 ABLATIONS = [
-    ("Critique loop (on vs off)", "no_critic", "default", "all", "baseline", {"critique": {"enabled": False}}),
-    ("Critique rounds (2 vs 1)", "critic_1round", "default", "all", "baseline", {"critique": {"rounds": 1}}),
-    ("Structured (a)-(h) template vs simple prompt", "simple_prompt", "default", "all", "baseline",
-     {"prompt_style": "simple"}),
+    ("Two-step outside->inside view vs one-step draft", "one_step", "default", "all", "baseline",
+     {"forecasting": {"mode": "one_step"}}),
+    ("Cross-pollinated outside views vs own", "no_cross_pollination", "default", "all", "baseline",
+     {"forecasting": {"cross_pollinate": False}}),
+    ("Critique loop (on vs off)", "default", "with_critic", "all", "baseline", None),
+    ("Critique rounds (2 vs 1)", "critic_1round", "with_critic", "all", "baseline", None),
+    ("Structured (a)-(h) template vs simple prompt (one-step)", "simple_prompt", "one_step", "all", "baseline",
+     None),
     ("3 forecasters vs 1", "forecasters_1", "default", "all", "baseline", {"ensemble": {"total_forecasters": 1}}),
     ("5 forecasters vs 3", "default", "forecasters_5", "all", "baseline", None),
     ("Mixture tool for numeric/date", "default", "mixture_numeric", "continuous", "baseline", None),
@@ -34,6 +38,7 @@ ABLATIONS = [
 ]
 # when "with" is an ablation config, KEEP means adopting it:
 ADOPT = {
+    "with_critic": {"critique": {"enabled": True}},
     "forecasters_5": {"ensemble": {"total_forecasters": 5}},
     "mixture_numeric": {"mixture": {"numeric": True}},
     "mixture_time_to_event": {"mixture": {"binary_time_to_event": True}},

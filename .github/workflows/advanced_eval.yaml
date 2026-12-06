@@ -15,7 +15,7 @@ on:
         options: [collect-and-research, score, compare, ablate, ensemble, research-sets, export-rl]
         default: collect-and-research
       configs:
-        description: "Config name(s), space separated. Empty = default (ensemble: ensemble). compare needs two"
+        description: "Config name(s), space separated. Empty = default. compare needs two"
         required: false
         default: ""
       n:

@@ -1,9 +1,17 @@
 """
 Forecaster stage: N forecasters (spread across model families) run in parallel.
-Each one:
-  1. writes a draft (structured (a)-(h) template, or a simple prompt),
-  2. passes code checks: format (with retries), arithmetic, unverified facts, consistency,
-  3. goes through `critique.rounds` rounds of: critic review -> structured response.
+
+forecasting.mode = two_step (default, after Panshul42's Q2-2025 winning bot):
+  1. OUTSIDE VIEW: each model family forecasts from the historical research only
+     (source analysis, reference classes, timeframe).
+  2. INSIDE VIEW: each forecaster starts from an outside view (with cross_pollinate, the one
+     written by the NEXT model family: claude <- gpt <- gemini <- claude) and adjusts for the
+     full research with an evidence-strength scale and a final checklist.
+forecasting.mode = one_step: a single draft with the (a)-(h) template.
+
+Then for every forecaster:
+  * code checks: format (with retries), arithmetic, unverified facts, consistency,
+  * optional (critique.enabled) rounds of: critic review -> structured response.
 """
 from __future__ import annotations
 
@@ -49,6 +57,14 @@ class MemberRun:
 
     def to_dict(self) -> dict:
         return self.__dict__.copy()
+
+
+@dataclass
+class OutsideView:
+    member: str
+    model: str
+    text: str
+    prediction: dict
 
 
 def forecaster_slots(cfg: Config) -> list[ForecasterSlot]:
@@ -144,6 +160,100 @@ and if you rely on your own background knowledge, label it clearly as "(backgrou
 (h) Forecast: weigh the above, starting from the outside view and adjusting for specific evidence.
 Good forecasters respect the status quo, avoid overconfidence, and leave probability for surprises.
 
+{checklist(qv)}
+{_answer_format(qv, cfg, True)}"""
+
+
+def checklist(qv: QuestionView) -> str:
+    """Panshul42's pre-submission checklist."""
+    if qv.kind == "binary":
+        consistency = '"<your probability> out of 100 times, <the resolution criteria> happens." Does that read right?'
+    elif qv.kind == "multiple_choice":
+        consistency = '"In 100 runs of the world, <top option> wins about <its %> times." Does that read right?'
+    else:
+        consistency = '"I would be surprised (1 in 10) if the outcome fell outside <P5>-<P95>." Is that true?'
+    return f"""Before the final answer, write this short checklist (one line each) and fix any mistake it finds:
+1. Restate the question and resolution criteria in under 30 words, with the exact time window
+   (bait-and-switch misreadings are common and costly).
+2. The outside-view baseline. Is your forecast still rooted in it? If not, why is now really different?
+3. Consistency: {consistency}
+4. The 3-5 pieces of evidence that drive your forecast, under 20 words each. Is each one really in
+   the research and true? Do not let the forecast hang on flimsy evidence.
+5. Blind spot: the one scenario most likely to make this forecast look silly, and how it shifts you.
+6. Status quo: the world usually changes slowly. Given the volatility and the time left, should you
+   nudge toward the status quo outcome?"""
+
+
+EVIDENCE_SCALE = """Evidence weighing scale:
+- STRONG (can justify large shifts): several independent, reliable, identifiable sources agree;
+  a clearly established causal mechanism; structural or institutional factors that are hard to change.
+- MODERATE (moderate shifts): one reliable, identifiable source with a clear method; indirect but
+  logical causal links; similar historical patterns with differences; current trends with momentum.
+- WEAK (small shifts): anecdotes; speculation; thin historical parallels; short-term or volatile indicators."""
+
+
+def outside_view_prompt(qv: QuestionView, cfg: Config, historical: str, today: str) -> str:
+    return f"""You are a professional superforecaster. Your task now is ONLY the OUTSIDE VIEW: a baseline
+forecast from history and reference classes. A colleague will adjust it for current news later.
+
+{qv.prompt_block(today)}
+
+Historical research (cite facts by their [n] numbers; label anything else "(background knowledge)").
+It comes from the internet, so keep healthy skepticism:
+{historical}
+
+Write your analysis with these headed sections:
+(a) Source analysis: one line per important source: what it says, its quality and date, and whether
+    it is fact or opinion. Only weigh opinions of identifiable experts or institutions.
+(b) Reference classes: name a few candidate reference classes, judge how well each fits this
+    question, and pick the best. Show the counts (e.g. "4 of 20 cases").
+(c) Timeframe: how long until resolution, and what happened over similar windows in the past.
+(d) Justification: combine the above into an outside-view forecast. Ignore this week's news.
+
+Calibration: aim for the true probability, neither hedged nor overconfident. Tie your number to a
+figure in the sources when you can. Small differences matter: 90% is 9:1 odds, 99% is 99:1.
+
+{_answer_format(qv, cfg, False)}"""
+
+
+def inside_view_prompt(qv: QuestionView, cfg: Config, research: str, today: str, notes: str,
+                       outside: OutsideView, own: bool) -> str:
+    who = "you" if own else "a colleague"
+    low_high = ("(d) Scenarios: the most plausible path to NO, and to YES."
+                if qv.kind == "binary" else
+                "(d) Scenarios: a plausible path to a LOW outcome, and to a HIGH one."
+                if qv.is_continuous else
+                "(d) Scenarios: a path to an unexpected option, and one that strongly favors the leader.")
+    return f"""You are a professional superforecaster making the FINAL, inside-view forecast.
+
+{qv.prompt_block(today)}
+
+An outside-view forecast (history and base rates only) was already made by {who}:
+<outside_view>
+{outside.text.strip()}
+</outside_view>
+
+Full research report, historical and current (cite facts by their [n] numbers; label anything else
+"(background knowledge)"). It comes from the internet, so keep healthy skepticism:
+{research}
+
+{notes}Write your analysis with these headed sections:
+(a) Source analysis: one line per important current source: what it says, its quality and date,
+    and whether it is fact or opinion. Only weigh opinions of identifiable experts or institutions.
+(b) Evidence analysis: rate each piece of evidence that bears on the resolution criteria with the
+    scale below.
+(c) Timeframe: time until resolution, and how your forecast would change if it were halved or doubled.
+{low_high}
+(e) Justification: start from the outside view and show how the strongest evidence moves you.
+    For a large shift, explain why the reference class no longer fits the current situation.
+
+{EVIDENCE_SCALE}
+
+Calibration: aim for the true probability, neither hedged nor overconfident. How would a 10-point
+shift sit with your analysis?
+
+{checklist(qv)}
+
 {_answer_format(qv, cfg, True)}"""
 
 
@@ -185,8 +295,31 @@ central forecast moved relative to your previous one).
 # ============================================================================ running one forecaster
 
 
+async def run_outside_view(
+    ctx: RunContext, cfg: Config, qv: QuestionView, slot: ForecasterSlot, historical: str
+) -> OutsideView:
+    messages = [{"role": "user", "content": outside_view_prompt(qv, cfg, historical, ctx.today)}]
+    text, _obj, pred = await _ask_and_validate(ctx, cfg, qv, slot, messages, "forecaster_outside")
+    return OutsideView(member=slot.member, model=slot.model, text=text, prediction=pred)
+
+
+def outside_view_source(cfg: Config, slot: ForecasterSlot) -> ForecasterSlot:
+    """
+    The slot whose outside view this forecaster reads. Fixed by the member list (not by which
+    slots happen to run), so eval runs of 1, 3 or 5 forecasters stay comparable:
+    cross_pollinate -> sample 1 of the NEXT member family; otherwise the forecaster's own.
+    """
+    members = cfg.get_path("ensemble.members")
+    if not cfg.get_path("forecasting.cross_pollinate", True) or len(members) < 2:
+        return slot
+    idx = next(i for i, m in enumerate(members) if m["name"] == slot.member)
+    nxt = members[(idx + 1) % len(members)]
+    return ForecasterSlot(member=nxt["name"], model=nxt["model"], sample=1)
+
+
 async def run_forecaster(
-    ctx: RunContext, cfg: Config, qv: QuestionView, slot: ForecasterSlot, research: str
+    ctx: RunContext, cfg: Config, qv: QuestionView, slot: ForecasterSlot, research: str,
+    outside: OutsideView | None = None,
 ) -> MemberRun:
     r = cfg.get_path
     research_body = research.split("## Sources")[0]
@@ -195,10 +328,17 @@ async def run_forecaster(
     stages: list[dict] = []
 
     base_notes = _arith_note(arithmetic_issues(research_body))
-    messages = [{"role": "user", "content": draft_prompt(qv, cfg, research, ctx.today, base_notes)}]
+    if outside is not None:
+        own = outside.member == slot.member
+        stages.append({"stage": f"outside_view (by {outside.member})", "text": outside.text,
+                       "prediction": outside.prediction})
+        prompt = inside_view_prompt(qv, cfg, research, ctx.today, base_notes, outside, own)
+    else:
+        prompt = draft_prompt(qv, cfg, research, ctx.today, base_notes)
+    messages = [{"role": "user", "content": prompt}]
     text, obj, pred = await _ask_and_validate(ctx, cfg, qv, slot, messages, "forecaster_draft")
     pred, text, obj = await _consistency_pass(ctx, cfg, qv, slot, messages, text, obj, pred, None, flags)
-    stages.append({"stage": "draft", "text": text, "prediction": pred})
+    stages.append({"stage": "inside_view" if outside is not None else "draft", "text": text, "prediction": pred})
 
     if r("critique.enabled"):
         for round_no in range(1, int(r("critique.rounds", 0)) + 1):
@@ -375,10 +515,36 @@ def _render_reasoning(slot: ForecasterSlot, stages: list[dict], flags: list[str]
     return "\n\n".join(parts)
 
 
-async def run_all_forecasters(ctx: RunContext, cfg: Config, qv: QuestionView, research: str) -> list[MemberRun]:
+async def run_slots(
+    ctx: RunContext, cfg: Config, qv: QuestionView, slots: list[ForecasterSlot], research: str,
+    historical: str | None = None,
+) -> list[MemberRun | BaseException]:
+    """Run these forecaster slots (two-step or one-step per config). Results align with `slots`."""
+    outside_for: dict[int, OutsideView | None] = {}
+    if cfg.get_path("forecasting.mode", "one_step") == "two_step":
+        sources = [outside_view_source(cfg, s) for s in slots]
+        needed = list({(s.member, s.sample): s for s in sources}.values())
+        hist = historical or research
+        outs = await asyncio.gather(*(run_outside_view(ctx, cfg, qv, s, hist) for s in needed),
+                                    return_exceptions=True)
+        by_key: dict[tuple, OutsideView] = {}
+        for s, o in zip(needed, outs):
+            if isinstance(o, BaseException):
+                ctx.warnings.append(f"Outside view {s.member}#{s.sample} failed: {type(o).__name__}: {o}")
+            else:
+                by_key[(s.member, s.sample)] = o
+        for i, src in enumerate(sources):
+            # fall back to any outside view that worked; none at all -> one-step draft
+            outside_for[i] = by_key.get((src.member, src.sample)) or next(iter(by_key.values()), None)
+    return await asyncio.gather(
+        *(run_forecaster(ctx, cfg, qv, s, research, outside_for.get(i)) for i, s in enumerate(slots)),
+        return_exceptions=True)
+
+
+async def run_all_forecasters(ctx: RunContext, cfg: Config, qv: QuestionView, research: str,
+                              historical: str | None = None) -> list[MemberRun]:
     slots = forecaster_slots(cfg)
-    results = await asyncio.gather(*(run_forecaster(ctx, cfg, qv, s, research) for s in slots),
-                                   return_exceptions=True)
+    results = await run_slots(ctx, cfg, qv, slots, research, historical)
     runs = []
     for slot, res in zip(slots, results):
         if isinstance(res, BaseException):
