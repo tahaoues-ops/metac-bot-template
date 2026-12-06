@@ -1,0 +1,4 @@
+# Ablation: turn the critique loop back on (2 rounds of critic -> response)
+extends: ../default.yaml
+critique:
+  enabled: true

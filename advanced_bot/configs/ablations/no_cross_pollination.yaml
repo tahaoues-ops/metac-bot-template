@@ -1,0 +1,4 @@
+# Ablation: each forecaster's inside view reads its OWN outside view
+extends: ../default.yaml
+forecasting:
+  cross_pollinate: false

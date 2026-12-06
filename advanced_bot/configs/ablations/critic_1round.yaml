@@ -1,0 +1,5 @@
+# Ablation: critique loop on, with one round instead of two
+extends: ../default.yaml
+critique:
+  enabled: true
+  rounds: 1

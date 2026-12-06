@@ -1,0 +1,5 @@
+# Ablation: one combined researcher instead of separate historical + current tracks
+extends: ../default.yaml
+research:
+  set_name: one_track_v1
+  two_track: false

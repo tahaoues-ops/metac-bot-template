@@ -1,0 +1,5 @@
+# Ablation: simple prompt instead of the (a)-(h) template (one-step mode; compare with one_step)
+extends: ../default.yaml
+prompt_style: simple
+forecasting:
+  mode: one_step

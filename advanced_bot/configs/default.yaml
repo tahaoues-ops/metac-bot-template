@@ -1,0 +1,132 @@
+# =============================================================================
+# Advanced bot — the ONE settings file.
+#
+# Every experiment config (configs/ablations/*.yaml ...)
+# starts with `extends: default.yaml` and only lists what it changes.
+#
+# Model names use LiteLLM format. With only OPENROUTER_API_KEY set, keep the
+# `openrouter/...` prefix. Check current names at https://openrouter.ai/models
+# =============================================================================
+
+name: default
+
+# Safety switch. Nothing is ever posted to Metaculus unless this is true AND
+# you pass --publish on the command line.
+publish_to_metaculus: false
+
+models:
+  researcher: openrouter/anthropic/claude-sonnet-5.5
+  summarizer: openrouter/anthropic/claude-haiku-5.5   # cheap model: 2-paragraph summary + per-page summaries
+  critic: openrouter/openai/gpt-6.2-astra             # only used when critique.enabled = true
+  leak_judge: openrouter/anthropic/claude-haiku-5.5   # eval only: flags research that reveals the answer
+  verifier: openrouter/anthropic/claude-haiku-5.5     # used when checks.verification = verify
+
+llm:
+  timeout_seconds: 240
+  max_retries: 2            # network/API retries per call
+  forecaster_temperature: 0.7
+  researcher_temperature: 0.2
+
+research:
+  # Research set name. Cached eval research is stored under eval_data/research/<set_name>/,
+  # so configs that use different tools must use different set names.
+  set_name: two_track_v1
+  min_iterations: 4         # the researcher must make at least this many tool calls
+  max_iterations: 6         # ... and at most this many
+  tools: [asknews, web, wikipedia, read_page]   # also available: futuresearch (see below)
+  # Two research tracks, as in Panshul42's Q2-2025 winning bot: one researcher gathers
+  # HISTORY (reference classes, base rates), a second gathers CURRENT news. Both run in
+  # parallel with the iteration limits below. The outside-view forecasting step sees only
+  # the historical report. false = one combined researcher (old behaviour).
+  two_track: true
+  historical_min_iterations: 2
+  historical_max_iterations: 4
+  # Lookback window = clamp(lookback_factor * days_until_resolution, min, max), ending at the
+  # cutoff (now for live runs, the question's open date in eval).
+  lookback_factor: 2.0
+  lookback_min_days: 30
+  lookback_max_days: 365
+  results_per_search: 8
+  asknews_rate_limit_seconds: 11      # free AskNews tier: ~1 call / 10 s
+  web_provider: exa                   # exa supports date filtering (needed for fair eval)
+
+futuresearch:
+  # Optional FutureSearch MCP server. Off unless "futuresearch" is in research.tools.
+  # Fill these from FutureSearch's own MCP docs; the key is read from the env var named here.
+  transport: streamable_http          # streamable_http | stdio
+  url: ""                             # e.g. the MCP endpoint URL FutureSearch gives you
+  api_key_env: FUTURESEARCH_API_KEY
+  command: ""                         # for stdio transport, e.g. "npx -y <package>"
+  tool_name: ""                       # the search tool's name on that server
+  query_argument: query
+  supports_date_filter: false         # if false, eval leak-check is the only guard
+
+summary:
+  enabled: true
+  use_for_forecast: false   # true = forecasters see the 2-paragraph summary instead of the full report
+
+ensemble:
+  # Total number of forecasters. They are spread round-robin across `members`
+  # (3 -> one per family, 5 -> 2,2,1 ...). The strongest frontier model from each
+  # of three companies; larger ensembles have not been shown to help.
+  total_forecasters: 3
+  members:
+    - {name: claude, model: openrouter/anthropic/claude-opus-5.5}
+    - {name: gpt, model: openrouter/openai/gpt-6.2-astra}
+    - {name: gemini, model: openrouter/google/gemini-4-argon}
+
+forecasting:
+  # two_step (Panshul42): an OUTSIDE-VIEW forecast from the historical research only,
+  # then an INSIDE-VIEW forecast that starts from it and adjusts for current evidence.
+  # one_step: a single draft with the (a)-(h) template (old behaviour).
+  mode: two_step
+  # Each forecaster's inside-view step reads the outside view written by a DIFFERENT
+  # model family (claude <- gpt <- gemini <- claude), which cuts single-model bias.
+  cross_pollinate: true
+
+prompt_style: structured    # structured = template (a)-(h) | simple
+
+critique:
+  # Off: triples the cost per forecaster, and LLM reviewers/judges have not been shown to
+  # improve accuracy. Compare with `python eval.py --config default --config with_critic`.
+  enabled: false
+  rounds: 2                 # draft -> (critic -> response) x rounds, when enabled
+
+checks:
+  verification: flag        # off | flag (mark & exclude) | verify (quick search, needs research tools)
+  arithmetic: true          # recompute counts/ratios/percentages in code
+  consistency: true         # evidence direction vs. number movement
+  max_format_retries: 2     # re-ask the model when its output fails validation
+
+mixture:
+  numeric: false            # numeric/date: model gives 1-4 scenarios, code computes percentiles
+  binary_time_to_event: false   # "before date" binaries: P(yes) = CDF(resolution date)
+
+aggregation:
+  binary: weighted_logodds  # median | mean | weighted_logodds
+  multiple_choice: mean     # mean | median | weighted_logodds (log pooling)
+  numeric: weighted_quantile_mean   # weighted_quantile_mean | median_quantile
+  extremize: 1.0            # keep at 1.0: extremizing hurt LLM ensembles in published tests
+  weights: {}               # {member_name: weight}; empty = equal. Only fit after 100+ resolved questions.
+  min_weight: 0.05          # floor so no model is ever removed entirely
+
+calibration:
+  # Platt scaling of the final binary probability: p' = sigmoid(a * logit(p) + b).
+  # Leave off until you have 100+ resolved questions; then `python eval.py ensemble`
+  # fits a and b out-of-sample and tells you whether it helps.
+  platt: false
+  a: 1.0
+  b: 0.0
+
+output:
+  log_dir: logs/advanced
+  arabic_summary: true      # extra cheap call: Arabic summary in the LOCAL log only (never posted)
+  min_probability: 0.02     # binary clamp: one confident miss costs more than extremes gain
+  max_probability: 0.98
+  mc_min_probability: 0.01  # each multiple-choice option gets at least 1%
+
+eval:
+  data_dir: eval_data
+  runs_dir: eval_runs
+  bootstrap_samples: 10000
+  significance: 0.05
